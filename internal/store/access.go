@@ -204,12 +204,48 @@ func (s *Store) Decide(ctx context.Context, id int, status, decidedBy, plex stri
 		return fmt.Errorf("decide access request %d: %w", id, err)
 	}
 	if busy {
-		// The decision is saved; only the scrub of the WAL is late. The next
-		// checkpoint, at the latest when the database closes, finishes it.
-		s.log.Warn("checkpoint blocked by a reader, the old plex account stays in the WAL until the next one",
-			"request", id)
+		// The decision is saved; only the scrub of the WAL is late.
+		s.log.Warn("checkpoint blocked by a reader, retrying it shortly", "request", id)
+		s.retryCheckpoint(1)
 	}
 	return nil
+}
+
+// maxCheckpointRetries bounds the retries of a blocked checkpoint. Closing
+// the database checkpoints it in any case.
+const maxCheckpointRetries = 20
+
+// retryCheckpoint schedules another checkpoint after a reader blocked one,
+// so an idle bot doesn't keep a scrubbed value in the WAL until it stops.
+// attempt counts from 1. At most one retry is scheduled at a time.
+func (s *Store) retryCheckpoint(attempt int) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.closed || s.retry != nil {
+		return
+	}
+	s.retries.Add(1)
+	s.retry = time.AfterFunc(s.retryAfter, func() {
+		defer s.retries.Done()
+		s.mu.Lock()
+		s.retry = nil
+		closed := s.closed
+		s.mu.Unlock()
+		if closed {
+			return
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		busy, err := s.checkpoint(ctx)
+		switch {
+		case err != nil:
+			s.log.Error("retry blocked checkpoint", "err", err)
+		case busy && attempt < maxCheckpointRetries:
+			s.retryCheckpoint(attempt + 1)
+		case busy:
+			s.log.Warn("checkpoint still blocked, leaving it to the next one", "attempts", attempt)
+		}
+	})
 }
 
 // checkpoint copies the WAL into the database file and truncates it. busy

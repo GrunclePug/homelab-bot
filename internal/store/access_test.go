@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 )
 
 func TestAccessRequests(t *testing.T) {
@@ -122,7 +123,7 @@ func holds(t *testing.T, path, s string) bool {
 }
 
 // TestCheckpointBusy checks that a checkpoint a reader blocks is noticed
-// rather than taken for done, and that the next one finishes the scrub.
+// rather than taken for done, and retried until it finishes the scrub.
 func TestCheckpointBusy(t *testing.T) {
 	ctx := context.Background()
 	path := filepath.Join(t.TempDir(), "bot.db")
@@ -132,6 +133,7 @@ func TestCheckpointBusy(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer s.Close()
+	s.retryAfter = 20 * time.Millisecond
 
 	// With nothing in the way, a checkpoint completes.
 	if busy, err := s.checkpoint(ctx); err != nil || busy {
@@ -170,13 +172,21 @@ func TestCheckpointBusy(t *testing.T) {
 		t.Errorf("decision not saved: %+v, %v", r, err)
 	}
 
+	// Once the reader is done, the scheduled retry finishes the scrub.
+	s.mu.Lock()
+	scheduled := s.retry != nil
+	s.mu.Unlock()
+	if !scheduled {
+		t.Fatal("no checkpoint retry scheduled")
+	}
 	if err := tx.Rollback(); err != nil {
 		t.Fatal(err)
 	}
-	if busy, err := s.checkpoint(ctx); err != nil || busy {
-		t.Fatalf("checkpoint after the reader: busy %v, err %v", busy, err)
-	}
-	if holds(t, path, email) {
-		t.Error("the address survived the checkpoint")
+	deadline := time.Now().Add(5 * time.Second)
+	for holds(t, path, email) {
+		if time.Now().After(deadline) {
+			t.Fatal("the address survived the retried checkpoint")
+		}
+		time.Sleep(10 * time.Millisecond)
 	}
 }

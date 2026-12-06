@@ -36,7 +36,7 @@ func (l brokenListener) Accept() (net.Conn, error) {
 
 func listen(t *testing.T) net.Listener {
 	t.Helper()
-	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	ln, err := net.Listen("tcp", "localhost:0")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -45,10 +45,11 @@ func listen(t *testing.T) net.Listener {
 
 func TestServeStops(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
+	ln := listen(t)
 	bot := &fakeBot{}
 	done := make(chan error, 1)
 	go func() {
-		done <- serve(ctx, &http.Server{Handler: http.NotFoundHandler()}, listen(t), bot, discard, time.Second, time.Second)
+		done <- serve(ctx, &http.Server{Handler: http.NotFoundHandler()}, ln, bot, discard, time.Second, time.Second)
 	}()
 	cancel()
 	if err := <-done; err != nil {
@@ -92,7 +93,11 @@ func TestServeShutdownTimesOut(t *testing.T) {
 			resp.Body.Close()
 		}
 	}()
-	<-entered
+	select {
+	case <-entered:
+	case <-time.After(5 * time.Second):
+		t.Fatal("request never reached the handler")
+	}
 	cancel()
 
 	err := <-done

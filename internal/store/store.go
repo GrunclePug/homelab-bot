@@ -16,6 +16,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	_ "modernc.org/sqlite"
@@ -31,6 +32,13 @@ type Store struct {
 	write *sql.DB
 	read  *sql.DB
 	log   *slog.Logger
+
+	// A checkpoint to retry after a reader blocked one; see retryCheckpoint.
+	retryAfter time.Duration
+	mu         sync.Mutex
+	closed     bool
+	retry      *time.Timer // nil if none is scheduled
+	retries    sync.WaitGroup
 }
 
 // Post is the Discord message posted for a Seerr issue.
@@ -62,7 +70,7 @@ func Open(ctx context.Context, path string, log *slog.Logger) (*Store, error) {
 	}
 	write.SetMaxOpenConns(1)
 	write.SetMaxIdleConns(1)
-	s := &Store{write: write, log: log}
+	s := &Store{write: write, log: log, retryAfter: 30 * time.Second}
 	if err := write.PingContext(ctx); err != nil {
 		write.Close()
 		return nil, fmt.Errorf("open database: %w", err)
@@ -88,8 +96,17 @@ func Open(ctx context.Context, path string, log *slog.Logger) (*Store, error) {
 	return s, nil
 }
 
-// Close closes the database, the readers before the writer.
+// Close closes the database, the readers before the writer. Closing the
+// writer, the last connection, checkpoints the WAL and removes it.
 func (s *Store) Close() error {
+	s.mu.Lock()
+	s.closed = true
+	if s.retry != nil && s.retry.Stop() {
+		s.retries.Done()
+	}
+	s.retry = nil
+	s.mu.Unlock()
+	s.retries.Wait()
 	return errors.Join(s.read.Close(), s.write.Close())
 }
 

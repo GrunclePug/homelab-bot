@@ -84,8 +84,8 @@ func (b *Bot) enter() bool {
 	return true
 }
 
-// Drain stops taking new interactions and waits until the running ones
-// have finished, or ctx ends. Call it before Close.
+// Drain stops taking new interactions and Seerr events and waits until the
+// running ones have finished, or ctx ends. Call it before Close.
 func (b *Bot) Drain(ctx context.Context) error {
 	b.mu.Lock()
 	b.closing = true
@@ -250,10 +250,19 @@ func (b *Bot) Ready() error {
 // HandleSeerr acts on a Seerr webhook payload. It carries on if Seerr
 // hangs up, or a post made but not yet recorded would be made again.
 func (b *Bot) HandleSeerr(ctx context.Context, p seerr.Payload) error {
+	// Drain waits for the event even after the listener has given up on
+	// it, so its post and the post's record are made together.
+	if !b.enter() {
+		return errShuttingDown
+	}
+	defer b.handlers.Done()
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), relayTimeout)
 	defer cancel()
 	return b.relay.handle(ctx, p)
 }
+
+// errShuttingDown refuses a Seerr event that arrives once Drain has begun.
+var errShuttingDown = errors.New("shutting down")
 
 // relayTimeout bounds the handling of one Seerr event.
 const relayTimeout = 30 * time.Second
