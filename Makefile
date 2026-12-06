@@ -22,6 +22,9 @@ lint:
 	$(GO) vet ./...
 	$(GO) tool staticcheck ./...
 
+vuln:
+	$(GO) tool govulncheck ./...
+
 clean:
 	rm -rf bin/
 
@@ -33,4 +36,4 @@ install: build
 uninstall:
 	rm -f $(DESTDIR)$(PREFIX)/bin/$(APP)
 
-.PHONY: all build run test fmt lint clean install uninstall
+.PHONY: all build run test fmt lint vuln clean install uninstall

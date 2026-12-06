@@ -115,7 +115,7 @@ func fakeSeerr(t *testing.T) *seerr.Client {
 
 func newTestRelay(t *testing.T) (*relay, *fakeDiscord, *store.Store) {
 	t.Helper()
-	st, err := store.Open(context.Background(), filepath.Join(t.TempDir(), "bot.db"))
+	st, err := store.Open(context.Background(), filepath.Join(t.TempDir(), "bot.db"), slog.New(slog.DiscardHandler))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -410,4 +410,47 @@ func seasonPlan(n int) replace.Plan {
 		})
 	}
 	return p
+}
+
+// blockingMsg holds CreateMessage until release is closed.
+type blockingMsg struct {
+	messenger
+	entered, release chan struct{}
+}
+
+func (m blockingMsg) CreateMessage(ch snowflake.ID, mc discord.MessageCreate, opts ...rest.RequestOpt) (*discord.Message, error) {
+	close(m.entered)
+	<-m.release
+	return m.messenger.CreateMessage(ch, mc, opts...)
+}
+
+// TestSeerrDrain checks that Drain waits for a Seerr event being relayed,
+// and that one arriving after it is refused.
+func TestSeerrDrain(t *testing.T) {
+	r, fd, st := newTestRelay(t)
+	m := blockingMsg{messenger: fd, entered: make(chan struct{}), release: make(chan struct{})}
+	r.msg = m
+	b := &Bot{relay: r}
+	done := make(chan error, 1)
+	go func() { done <- b.HandleSeerr(context.Background(), payload(seerr.NotifyIssueCreated, "7")) }()
+	<-m.entered
+
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Millisecond)
+	defer cancel()
+	if err := b.Drain(ctx); err == nil {
+		t.Error("Drain returned while a Seerr event was being relayed")
+	}
+	close(m.release)
+	if err := b.Drain(context.Background()); err != nil {
+		t.Errorf("Drain after the event: %v", err)
+	}
+	if err := <-done; err != nil {
+		t.Fatalf("HandleSeerr: %v", err)
+	}
+	if _, ok, err := st.Post(context.Background(), 7); err != nil || !ok {
+		t.Errorf("post not recorded: ok %v, err %v", ok, err)
+	}
+	if err := b.HandleSeerr(context.Background(), payload(seerr.NotifyIssueCreated, "8")); !errors.Is(err, errShuttingDown) {
+		t.Errorf("HandleSeerr after Drain = %v, want errShuttingDown", err)
+	}
 }

@@ -65,7 +65,7 @@ func (s *Store) CreateRequest(ctx context.Context, r AccessRequest) (int, error)
 	if r.CreatedAt.IsZero() {
 		r.CreatedAt = time.Now()
 	}
-	res, err := s.db.ExecContext(ctx,
+	res, err := s.write.ExecContext(ctx,
 		`INSERT INTO access_request (user_id, user_name, plex, note, status, created_at)
 		 VALUES (?, ?, ?, ?, ?, ?)`,
 		r.UserID, r.UserName, r.Plex, r.Note, StatusPending, r.CreatedAt.UTC().Format(time.RFC3339))
@@ -84,7 +84,7 @@ func (s *Store) CreateRequest(ctx context.Context, r AccessRequest) (int, error)
 
 // DeleteRequest removes a request, for one whose post couldn't be made.
 func (s *Store) DeleteRequest(ctx context.Context, id int) error {
-	if _, err := s.db.ExecContext(ctx, "DELETE FROM access_request WHERE id = ?", id); err != nil {
+	if _, err := s.write.ExecContext(ctx, "DELETE FROM access_request WHERE id = ?", id); err != nil {
 		return fmt.Errorf("delete access request %d: %w", id, err)
 	}
 	return nil
@@ -92,7 +92,7 @@ func (s *Store) DeleteRequest(ctx context.Context, id int) error {
 
 // SetRequestPost records the approval post for a request.
 func (s *Store) SetRequestPost(ctx context.Context, id int, channelID, messageID string) error {
-	_, err := s.db.ExecContext(ctx,
+	_, err := s.write.ExecContext(ctx,
 		"UPDATE access_request SET channel_id = ?, message_id = ? WHERE id = ?", channelID, messageID, id)
 	if err != nil {
 		return fmt.Errorf("set post for access request %d: %w", id, err)
@@ -103,7 +103,7 @@ func (s *Store) SetRequestPost(ctx context.Context, id int, channelID, messageID
 // OpenRequest reports whether a member has an open request.
 func (s *Store) OpenRequest(ctx context.Context, userID string) (bool, error) {
 	var n int
-	err := s.db.QueryRowContext(ctx,
+	err := s.read.QueryRowContext(ctx,
 		"SELECT count(*) FROM access_request WHERE user_id = ? AND status IN (?, ?)",
 		userID, StatusPending, StatusProcessing).Scan(&n)
 	if err != nil {
@@ -145,7 +145,7 @@ func scanRequest(row scanner) (AccessRequest, error) {
 
 // Request returns a request. ok is false if there is none.
 func (s *Store) Request(ctx context.Context, id int) (AccessRequest, bool, error) {
-	r, err := scanRequest(s.db.QueryRowContext(ctx,
+	r, err := scanRequest(s.read.QueryRowContext(ctx,
 		"SELECT "+requestColumns+" FROM access_request WHERE id = ?", id))
 	if errors.Is(err, sql.ErrNoRows) {
 		return AccessRequest{}, false, nil
@@ -164,7 +164,7 @@ func (s *Store) Processing(ctx context.Context) ([]AccessRequest, error) {
 // MarkInvited records that the account has Plex access, new or already
 // had, and plexAccount, its plex.Account or "" if not tracked.
 func (s *Store) MarkInvited(ctx context.Context, id int, plexAccount string, already bool) error {
-	_, err := s.db.ExecContext(ctx, "UPDATE access_request SET invited_at = ?, plex_account = ?, plex_already = ? WHERE id = ?",
+	_, err := s.write.ExecContext(ctx, "UPDATE access_request SET invited_at = ?, plex_account = ?, plex_already = ? WHERE id = ?",
 		time.Now().UTC().Format(time.RFC3339), plexAccount, already, id)
 	if err != nil {
 		return fmt.Errorf("mark access request %d invited: %w", id, err)
@@ -176,7 +176,7 @@ func (s *Store) MarkInvited(ctx context.Context, id int, plexAccount string, alr
 // approver, and reports whether it was in from, so two clicks can't both
 // act.
 func (s *Store) Claim(ctx context.Context, id int, from, to, by string) (bool, error) {
-	res, err := s.db.ExecContext(ctx,
+	res, err := s.write.ExecContext(ctx,
 		"UPDATE access_request SET status = ?, decided_by = ? WHERE id = ? AND status = ?", to, by, id, from)
 	if err != nil {
 		return false, fmt.Errorf("claim access request %d: %w", id, err)
@@ -191,7 +191,7 @@ func (s *Store) Claim(ctx context.Context, id int, from, to, by string) (bool, e
 // Decide closes a request as approved, denied or failed, replacing the Plex
 // account with plex, normally masked, so no copy is kept on disk.
 func (s *Store) Decide(ctx context.Context, id int, status, decidedBy, plex string) error {
-	_, err := s.db.ExecContext(ctx,
+	_, err := s.write.ExecContext(ctx,
 		"UPDATE access_request SET status = ?, decided_by = ?, decided_at = ?, plex = ? WHERE id = ?",
 		status, decidedBy, time.Now().UTC().Format(time.RFC3339), plex, id)
 	if err != nil {
@@ -199,10 +199,65 @@ func (s *Store) Decide(ctx context.Context, id int, status, decidedBy, plex stri
 	}
 	// secure_delete clears the old value from the database file, but the
 	// WAL keeps it until a checkpoint.
-	if _, err := s.db.ExecContext(ctx, "PRAGMA wal_checkpoint(TRUNCATE)"); err != nil {
-		return fmt.Errorf("decide access request %d: checkpoint: %w", id, err)
+	busy, err := s.checkpoint(ctx)
+	if err != nil {
+		return fmt.Errorf("decide access request %d: %w", id, err)
+	}
+	if busy {
+		// The decision is saved; only the scrub of the WAL is late.
+		s.log.Warn("checkpoint blocked by a reader, retrying it shortly", "request", id)
+		s.retryCheckpoint(1)
 	}
 	return nil
+}
+
+// maxCheckpointRetries bounds the retries of a blocked checkpoint. Closing
+// the database checkpoints it in any case.
+const maxCheckpointRetries = 20
+
+// retryCheckpoint schedules another checkpoint after a reader blocked one,
+// so an idle bot doesn't keep a scrubbed value in the WAL until it stops.
+// attempt counts from 1. At most one retry is scheduled at a time.
+func (s *Store) retryCheckpoint(attempt int) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.closed || s.retry != nil {
+		return
+	}
+	s.retries.Add(1)
+	s.retry = time.AfterFunc(s.retryAfter, func() {
+		defer s.retries.Done()
+		s.mu.Lock()
+		s.retry = nil
+		closed := s.closed
+		s.mu.Unlock()
+		if closed {
+			return
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		busy, err := s.checkpoint(ctx)
+		switch {
+		case err != nil:
+			s.log.Error("retry blocked checkpoint", "err", err)
+		case busy && attempt < maxCheckpointRetries:
+			s.retryCheckpoint(attempt + 1)
+		case busy:
+			s.log.Warn("checkpoint still blocked, leaving it to the next one", "attempts", attempt)
+		}
+	})
+}
+
+// checkpoint copies the WAL into the database file and truncates it. busy
+// reports that a reader kept it from finishing, which SQLite signals in
+// the result row rather than as an error.
+func (s *Store) checkpoint(ctx context.Context) (busy bool, err error) {
+	var blocked, logFrames, checkpointed int
+	err = s.write.QueryRowContext(ctx, "PRAGMA wal_checkpoint(TRUNCATE)").Scan(&blocked, &logFrames, &checkpointed)
+	if err != nil {
+		return false, fmt.Errorf("checkpoint: %w", err)
+	}
+	return blocked != 0, nil
 }
 
 // Shares lists a member's approvals whose Plex access is still tracked,
@@ -217,7 +272,7 @@ func (s *Store) Shares(ctx context.Context, userID string) ([]AccessRequest, err
 // may cover the same access: one for plexAccount, or one for an account
 // that already had access but isn't known.
 func (s *Store) NewerApproval(ctx context.Context, userID string, id int, plexAccount string) (newer int, ok bool, err error) {
-	err = s.db.QueryRowContext(ctx,
+	err = s.read.QueryRowContext(ctx,
 		`SELECT id FROM access_request
 		 WHERE user_id = ? AND id > ? AND status = ? AND (plex_account = ? OR (plex_account = '' AND plex_already = 1))
 		 ORDER BY id DESC LIMIT 1`,
@@ -241,7 +296,7 @@ func (s *Store) SetShareState(ctx context.Context, id int, to string, from ...st
 	for _, f := range from {
 		args = append(args, f)
 	}
-	res, err := s.db.ExecContext(ctx,
+	res, err := s.write.ExecContext(ctx,
 		"UPDATE access_request SET share_state = ? WHERE id = ? AND share_state IN (?"+
 			strings.Repeat(", ?", len(from)-1)+")", args...)
 	if err != nil {
@@ -261,7 +316,7 @@ func (s *Store) Removing(ctx context.Context) ([]AccessRequest, error) {
 
 // SetSharePost records the "Remove Plex access?" card of a request.
 func (s *Store) SetSharePost(ctx context.Context, id int, channelID, messageID string) error {
-	_, err := s.db.ExecContext(ctx,
+	_, err := s.write.ExecContext(ctx,
 		"UPDATE access_request SET share_channel_id = ?, share_message_id = ? WHERE id = ?", channelID, messageID, id)
 	if err != nil {
 		return fmt.Errorf("set plex share post of access request %d: %w", id, err)
@@ -273,7 +328,7 @@ func (s *Store) SetSharePost(ctx context.Context, id int, channelID, messageID s
 // before was approved for plexAccount.
 func (s *Store) HadAccount(ctx context.Context, userID, plexAccount string, before int) (bool, error) {
 	var n int
-	err := s.db.QueryRowContext(ctx,
+	err := s.read.QueryRowContext(ctx,
 		`SELECT count(*) FROM access_request
 		 WHERE user_id = ? AND plex_account = ? AND status = ? AND id < ?`,
 		userID, plexAccount, StatusApproved, before).Scan(&n)
@@ -299,7 +354,7 @@ func (s *Store) TrackedShares(ctx context.Context) ([]AccessRequest, error) {
 }
 
 func (s *Store) listRequests(ctx context.Context, what, where string, args ...any) ([]AccessRequest, error) {
-	rows, err := s.db.QueryContext(ctx, "SELECT "+requestColumns+" FROM access_request"+where, args...)
+	rows, err := s.read.QueryContext(ctx, "SELECT "+requestColumns+" FROM access_request"+where, args...)
 	if err != nil {
 		return nil, fmt.Errorf("list %s: %w", what, err)
 	}
