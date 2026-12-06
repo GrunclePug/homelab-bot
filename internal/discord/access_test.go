@@ -197,7 +197,7 @@ func (s *faultyStore) SetRequestPost(ctx context.Context, id int, ch, msg string
 
 func newTestAccess(t *testing.T) (*access, *fakeAccessDiscord, *fakePlexTV, *store.Store) {
 	t.Helper()
-	st, err := store.Open(context.Background(), filepath.Join(t.TempDir(), "bot.db"))
+	st, err := store.Open(context.Background(), filepath.Join(t.TempDir(), "bot.db"), slog.New(slog.DiscardHandler))
 	if err != nil {
 		t.Fatal(err)
 	}

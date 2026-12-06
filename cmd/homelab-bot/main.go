@@ -95,7 +95,7 @@ func run() error {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
-	st, err := store.Open(ctx, cfg.DBPath)
+	st, err := store.Open(ctx, cfg.DBPath, log)
 	if err != nil {
 		return err
 	}
@@ -167,33 +167,59 @@ func run() error {
 	}()
 	log.Info("connected to discord")
 
+	return serve(ctx, srv, ln, bot, log, 30*time.Second, 90*time.Second)
+}
+
+// drainer waits for running work to finish, as discord.Bot does.
+type drainer interface {
+	Drain(ctx context.Context) error
+}
+
+// serve runs srv on ln until ctx ends or the listener fails, then shuts
+// the listener down, giving it up to shutdownTimeout, and drains bot,
+// giving it up to drainTimeout. It drains even when the listener failed or
+// its shutdown timed out, and returns the listener's errors.
+func serve(ctx context.Context, srv *http.Server, ln net.Listener, bot drainer, log *slog.Logger,
+	shutdownTimeout, drainTimeout time.Duration) error {
 	errc := make(chan error, 1)
 	go func() {
-		log.Info("listening", "addr", cfg.ListenAddr)
-		if err := srv.Serve(ln); !errors.Is(err, http.ErrServerClosed) {
-			errc <- fmt.Errorf("listen: %w", err)
-			return
+		log.Info("listening", "addr", ln.Addr().String())
+		err := srv.Serve(ln)
+		if errors.Is(err, http.ErrServerClosed) {
+			err = nil
+		} else {
+			err = fmt.Errorf("listen: %w", err)
 		}
-		errc <- nil
+		errc <- err
 	}()
 
+	var serveErr error
+	served := false
 	select {
-	case err := <-errc:
-		return err
+	case serveErr = <-errc:
+		served = true
+		log.Info("shutting down", "reason", "listener failed")
 	case <-ctx.Done():
+		log.Info("shutting down")
 	}
-	log.Info("shutting down")
+
 	// Let Seerr webhooks, then Discord clicks such as a Replace, finish
 	// before Discord and the database close.
-	shutCtx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	shutCtx, cancel := context.WithTimeout(context.Background(), shutdownTimeout)
 	defer cancel()
+	var shutErr error
 	if err := srv.Shutdown(shutCtx); err != nil {
-		return fmt.Errorf("shut down listener: %w", err)
+		shutErr = fmt.Errorf("shut down listener: %w", err)
+		srv.Close()
 	}
-	drainCtx, cancelDrain := context.WithTimeout(context.Background(), 90*time.Second)
+	drainCtx, cancelDrain := context.WithTimeout(context.Background(), drainTimeout)
 	defer cancelDrain()
 	if err := bot.Drain(drainCtx); err != nil {
 		log.Warn("shutting down anyway", "err", err)
 	}
-	return <-errc
+	if !served {
+		// Shutdown has made Serve return.
+		serveErr = <-errc
+	}
+	return errors.Join(serveErr, shutErr)
 }

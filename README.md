@@ -200,6 +200,7 @@ make run      # run locally as version dev
 make test     # run the tests
 make fmt      # format the code
 make lint     # go vet and staticcheck
+make vuln     # check dependencies for known vulnerabilities (govulncheck)
 make build    # build bin/homelab-bot
 make clean    # remove build output
 ```

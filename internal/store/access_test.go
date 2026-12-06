@@ -3,15 +3,18 @@ package store
 import (
 	"bytes"
 	"context"
+	"database/sql"
 	"errors"
+	"log/slog"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 )
 
 func TestAccessRequests(t *testing.T) {
 	ctx := context.Background()
-	s, err := Open(ctx, filepath.Join(t.TempDir(), "bot.db"))
+	s, err := Open(ctx, filepath.Join(t.TempDir(), "bot.db"), discard)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -84,7 +87,7 @@ func TestScrubLeavesNoCopy(t *testing.T) {
 	ctx := context.Background()
 	dir := t.TempDir()
 	path := filepath.Join(dir, "bot.db")
-	s, err := Open(ctx, path)
+	s, err := Open(ctx, path, discard)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -97,14 +100,83 @@ func TestScrubLeavesNoCopy(t *testing.T) {
 	if err := s.Decide(ctx, id, StatusApproved, "bob", "s•••@e•••.com"); err != nil {
 		t.Fatal(err)
 	}
+	if holds(t, path, email) {
+		t.Error("the database still holds the address")
+	}
+}
+
+// holds reports whether any of the database's files contain s.
+func holds(t *testing.T, path, s string) bool {
+	t.Helper()
 	files, _ := filepath.Glob(path + "*")
 	for _, f := range files {
 		b, err := os.ReadFile(f)
 		if err != nil {
 			t.Fatal(err)
 		}
-		if bytes.Contains(b, []byte(email)) {
-			t.Errorf("%s still holds the address", filepath.Base(f))
+		if bytes.Contains(b, []byte(s)) {
+			return true
 		}
+	}
+	return false
+}
+
+// TestCheckpointBusy checks that a checkpoint a reader blocks is noticed
+// rather than taken for done, and that the next one finishes the scrub.
+func TestCheckpointBusy(t *testing.T) {
+	ctx := context.Background()
+	path := filepath.Join(t.TempDir(), "bot.db")
+	var logged strings.Builder
+	s, err := Open(ctx, path, slog.New(slog.NewTextHandler(&logged, nil)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+
+	// With nothing in the way, a checkpoint completes.
+	if busy, err := s.checkpoint(ctx); err != nil || busy {
+		t.Fatalf("idle checkpoint: busy %v, err %v", busy, err)
+	}
+
+	const email = "busy-scrub@example.com"
+	id, err := s.CreateRequest(ctx, AccessRequest{UserID: "1", UserName: "ann", Plex: email})
+	if err != nil {
+		t.Fatal(err)
+	}
+	// A reader holding a snapshot blocks a TRUNCATE checkpoint. Don't wait
+	// out the busy timeout on the writer's single connection.
+	if _, err := s.write.ExecContext(ctx, "PRAGMA busy_timeout = 0"); err != nil {
+		t.Fatal(err)
+	}
+	tx, err := s.read.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var n int
+	if err := tx.QueryRowContext(ctx, "SELECT count(*) FROM access_request").Scan(&n); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := s.Decide(ctx, id, StatusDenied, "bob", "b•••@e•••.com"); err != nil {
+		t.Fatalf("Decide with a busy checkpoint: %v", err)
+	}
+	if !strings.Contains(logged.String(), "checkpoint blocked") {
+		t.Errorf("busy checkpoint not logged: %q", logged.String())
+	}
+	if !holds(t, path, email) {
+		t.Fatal("the address is already gone, so the checkpoint wasn't blocked")
+	}
+	if r, _, err := s.Request(ctx, id); err != nil || r.Status != StatusDenied {
+		t.Errorf("decision not saved: %+v, %v", r, err)
+	}
+
+	if err := tx.Rollback(); err != nil {
+		t.Fatal(err)
+	}
+	if busy, err := s.checkpoint(ctx); err != nil || busy {
+		t.Fatalf("checkpoint after the reader: busy %v, err %v", busy, err)
+	}
+	if holds(t, path, email) {
+		t.Error("the address survived the checkpoint")
 	}
 }

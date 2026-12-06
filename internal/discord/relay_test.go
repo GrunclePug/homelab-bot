@@ -115,7 +115,7 @@ func fakeSeerr(t *testing.T) *seerr.Client {
 
 func newTestRelay(t *testing.T) (*relay, *fakeDiscord, *store.Store) {
 	t.Helper()
-	st, err := store.Open(context.Background(), filepath.Join(t.TempDir(), "bot.db"))
+	st, err := store.Open(context.Background(), filepath.Join(t.TempDir(), "bot.db"), slog.New(slog.DiscardHandler))
 	if err != nil {
 		t.Fatal(err)
 	}
